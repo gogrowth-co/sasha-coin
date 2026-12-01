@@ -97,12 +97,25 @@ const POOL_REGISTRY = {
     volatile: 'token0',
     hlPerp: 'ETH',
   },
+  // WETH/USDC Uniswap v3 0.05% (tickSpacing 10), the 2026-12-01 position. Factory getPool(WETH,USDC,500)
+  // returns this address; its NFTs live on the Uniswap v3 NonfungiblePositionManager, not Aerodrome's.
+  '0xd0b53d9277642d899df5c87a3966a349a798f224': {
+    token0: { symbol: 'WETH', decimals: 18 },
+    token1: { symbol: 'USDC', decimals: 6 },
+    volatile: 'token0',
+    hlPerp: 'ETH',
+    venue: 'uniswap',
+  },
 }
 
 // Aerodrome Slipstream slot0 returns 6 fields (no feeProtocol uint8, unlike Uniswap v3)
 const POOL_ABI  = ['function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,bool)']
 const NFT_ABI   = ['function positions(uint256) view returns (uint96 nonce,address operator,address token0,address token1,int24 tickSpacing,int24 tickLower,int24 tickUpper,uint128 liquidity,uint256,uint256,uint128,uint128)']
 const NFT_MGR   = '0x827922686190790b37229fd06084350E74485b72' // Aerodrome Slipstream NftPositionManager (Base)
+// Uniswap v3 (Base): slot0 has 7 fields, positions() has uint24 fee where Slipstream has int24 tickSpacing.
+const UNI_POOL_ABI = ['function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16,uint16,uint16,uint8,bool)']
+const UNI_NFT_ABI  = ['function positions(uint256) view returns (uint96 nonce,address operator,address token0,address token1,uint24 fee,int24 tickLower,int24 tickUpper,uint128 liquidity,uint256,uint256,uint128,uint128)']
+const UNI_NFT_MGR  = '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1' // Uniswap v3 NonfungiblePositionManager (Base), verified on-chain 2026-12-01
 
 function log(...a) { console.log(...a) }
 
@@ -140,8 +153,9 @@ async function computeLpDelta(position) {
   const reg = POOL_REGISTRY[(position.poolAddress || '').toLowerCase()]
   if (!reg) { log(`  no pool registry entry for ${position.poolAddress}`); return null }
   const provider = await baseProvider()
-  const pool = new ethers.Contract(position.poolAddress, POOL_ABI, provider)
-  const nft  = new ethers.Contract(NFT_MGR, NFT_ABI, provider)
+  const uni  = reg.venue === 'uniswap'
+  const pool = new ethers.Contract(position.poolAddress, uni ? UNI_POOL_ABI : POOL_ABI, provider)
+  const nft  = new ethers.Contract(uni ? UNI_NFT_MGR : NFT_MGR, uni ? UNI_NFT_ABI : NFT_ABI, provider)
   const [slot0, pos] = await Promise.all([pool.slot0(), nft.positions(position.nftTokenId)])
   const sqrtPriceX96 = slot0[0]
   const tickLower = Number(pos[5]), tickUpper = Number(pos[6]), liquidity = pos[7]

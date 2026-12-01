@@ -65,7 +65,7 @@ curl -s "https://api.github.com/repos/hyperliquid-dex/hyperliquid-python-sdk/rel
 ### Step 4: Contract address verification
 ```bash
 # Verify Uniswap v3 NftPosManager still active on Base
-curl -s "https://api.basescan.org/api?module=contract&action=getabi&address=0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f6" | \
+curl -s "https://api.basescan.org/api?module=contract&action=getabi&address=0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1" | \
   python3 -c "import sys,json; r=json.load(sys.stdin); print('UniV3 NftPosManager:', 'OK' if r['status']=='1' else 'NOT FOUND')"
 ```
 

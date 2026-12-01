@@ -61,7 +61,7 @@ DAI:    0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb  (18 decimals)
 ### Contract Addresses
 ```
 Factory:                    0x33128a8fC17869897dcE68Ed026d694621f6FDfD
-NonfungiblePositionManager: 0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f6
+NonfungiblePositionManager: 0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1
 SwapRouter02:               0x2626664c2603336E57B271c5C0b26F421741e481
 QuoterV2:                   0x222cA98F00eD15B1faE10B61c277703a194cf5d2
 ```

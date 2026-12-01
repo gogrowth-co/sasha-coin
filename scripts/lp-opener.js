@@ -86,7 +86,7 @@ const ADDR = {
     USDC:  '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
     cbBTC: '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf',
     // Uniswap v3
-    UNISWAP_NFT_MGR:    '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f6',
+    UNISWAP_NFT_MGR:    '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1',
     UNISWAP_SWAP_ROUTER: '0x2626664c2603336E57B271c5C0b26F421741e481',
     // Aerodrome Slipstream
     AERO_NFT_MGR:    '0x827922686190790b37229fd06084350E74485b72',
@@ -637,12 +637,16 @@ async function openPosition(position, dryRun) {
     const receipt = await mintTx.wait()
     log(`  Mint tx: ${receipt.hash}`)
 
-    // Parse tokenId from IncreaseLiquidity event (topic[0] = keccak256("IncreaseLiquidity(uint256,uint128,uint256,uint256)"))
-    const INCREASE_LIQUIDITY_TOPIC = '0x3067048beee31b25b2f1681f88dac838c8bba36af25bfb2b7cf7473a5847e35'
+    // tokenId = the NFT minted to us: ERC-721 Transfer(from 0x0) emitted by the position manager.
+    // (2026-12-01: the old IncreaseLiquidity topic constant was 63 hex digits, so it never matched
+    // and every open was recorded with tokenId null.)
+    const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)')
+    const ZERO_TOPIC = ethers.zeroPadValue('0x', 32)
     let tokenId = null
     for (const log_ of receipt.logs) {
-        if (log_.topics[0] === INCREASE_LIQUIDITY_TOPIC) {
-            tokenId = BigInt(log_.topics[1]).toString()
+        if (log_.address.toLowerCase() === nftMgrAddr.toLowerCase() && log_.topics[0] === TRANSFER_TOPIC &&
+            log_.topics[1] === ZERO_TOPIC && log_.topics.length === 4) {
+            tokenId = BigInt(log_.topics[3]).toString()
             break
         }
     }

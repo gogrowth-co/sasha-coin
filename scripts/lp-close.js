@@ -64,7 +64,7 @@ const TOKEN_ID = BigInt(tokenIdArg)
 const VENUE = args.includes('--venue') ? args[args.indexOf('--venue') + 1] : 'aerodrome'
 if (!['aerodrome', 'uniswap'].includes(VENUE)) { console.error('--venue must be aerodrome or uniswap'); process.exit(1) }
 const NPM = VENUE === 'uniswap'
-  ? '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f6'   // Uniswap v3 NonfungiblePositionManager (Base)
+  ? '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1'   // Uniswap v3 NonfungiblePositionManager (Base)
   : '0x827922686190790b37229fd06084350E74485b72'   // Aerodrome Slipstream NftPositionManager
 const SLIPPAGE = 0.03
 const GAS_LIMIT = 600000n

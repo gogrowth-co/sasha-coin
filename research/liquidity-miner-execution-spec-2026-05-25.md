@@ -54,7 +54,7 @@ Phase 1 first: stable/stable pools have near-zero IL. If something breaks, capit
 | AERO token address | Base | ❌ UNVERIFIED | Cross-check Aerodrome docs + basescan.org |
 | cbBTC token address | Base | ❌ UNVERIFIED | Cross-check Coinbase docs + basescan.org |
 | NonfungiblePositionManager | Aerodrome Slipstream | ❌ UNVERIFIED | Aerodrome GitHub or basescan |
-| NonfungiblePositionManager | Uniswap v3 on Base | ❌ UNVERIFIED | `0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f6` — **confirm against basescan before use** |
+| NonfungiblePositionManager | Uniswap v3 on Base | ❌ UNVERIFIED | `0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1` — **confirm against basescan before use** |
 
 **Quarantined pool — do not trade until verified:**
 - Aerodrome Slipstream USDC/cbBTC at 227% APY is flagged as a likely narrow-range outlier. Confirm actual 30-day fee APR (not point-in-time APY), range width, and TVL stability before including in any phase.
