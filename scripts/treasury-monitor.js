@@ -348,31 +348,64 @@ async function fetchAllWallets(previous, prices, now) {
     return out
 }
 
-// ─── Deposit detection (Solana side via Helius/Solscan-style RPC) ───────────
+// ─── Deposit detection (Solana, from the chain) ─────────────────────────────
 //
-// Compares current SPL token balances vs last snapshot. Any positive delta on
-// USDC/USDT/USDS that isn't explained by a known trade close = deposit.
+// A deposit is money someone else sent: a successful transaction that raised
+// her balance and that her wallet did NOT sign. Her own LP closes, claims and
+// swaps are signed by her, so they never count (2026-12-01: the old rule
+// compared balances between snapshots and logged every LP close as a deposit).
 //
-function detectDeposits(currentBalances, lastSnapshot) {
-    if (!lastSnapshot || !lastSnapshot.tokens) return []
-    const lastByToken = Object.fromEntries((lastSnapshot.tokens || []).map(t => [t.symbol, t]))
-    const deposits = []
-    const stables = new Set(['USDC', 'USDT', 'USDS', 'DAI'])
+// Cursor: the newest signature already examined, kept in deposits.json. The
+// first run only sets the cursor (no backfill). If the RPC fails, nothing is
+// reported and the cursor stays put, so the next run looks at the same window.
+const SOLANA_RPC = process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com'
+const SOLANA_STABLE_MINTS = {
+    EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: 'USDC',
+    Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: 'USDT',
+    USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB: 'USD1',
+}
+const DEPOSIT_MIN_USD = 1   // ignore dust
+const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-    for (const t of currentBalances.tokens) {
-        if (!stables.has(t.symbol)) continue
-        const prevBal = lastByToken[t.symbol]?.balance || 0
-        const delta = t.balance - prevBal
-        if (delta > 1) {   // ignore <$1 dust changes
-            deposits.push({
-                symbol: t.symbol,
-                amount: delta,
-                usdValue: t.usdValue ? (t.usdValue * delta / t.balance) : delta,
-                detectedAt: new Date().toISOString(),
-            })
+async function detectDeposits(cursor, prices) {
+    const sigs = await rpcCall(SOLANA_RPC, 'getSignaturesForAddress',
+        [SOLANA_WALLET, cursor ? { until: cursor, limit: 100 } : { limit: 1 }])
+    if (!sigs.length) return { deposits: [], cursor }
+    const newest = sigs[0].signature
+    if (!cursor) return { deposits: [], cursor: newest, initialized: true }
+    if (sigs.length === 100) warn('100+ Solana txs since last run: only the newest 100 checked for deposits')
+
+    const deposits = []
+    for (const s of [...sigs].reverse()) {
+        if (s.err) continue
+        // The public RPC rate-limits getTransaction: pace the calls, retry once on a limit.
+        await sleep(500)
+        const params = [s.signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }]
+        const tx = await rpcCall(SOLANA_RPC, 'getTransaction', params)
+            .catch(async e => { if (!/too many|429/i.test(e.message)) throw e; await sleep(5000); return rpcCall(SOLANA_RPC, 'getTransaction', params) })
+        if (!tx || tx.meta?.err) continue
+        const keys = tx.transaction.message.accountKeys
+        const self = keys.find(k => k.pubkey === SOLANA_WALLET)
+        if (!self || self.signer) continue          // her own action, or not touching her account
+        const at = tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : new Date().toISOString()
+
+        const tokenDelta = {}
+        for (const [list, sign] of [[tx.meta.preTokenBalances || [], -1], [tx.meta.postTokenBalances || [], 1]]) {
+            for (const b of list) {
+                if (b.owner !== SOLANA_WALLET) continue
+                tokenDelta[b.mint] = (tokenDelta[b.mint] || 0) + sign * Number(b.uiTokenAmount.uiAmount || 0)
+            }
         }
+        for (const [mint, amount] of Object.entries(tokenDelta)) {
+            const symbol = SOLANA_STABLE_MINTS[mint]
+            if (symbol && amount >= DEPOSIT_MIN_USD) deposits.push({ symbol, amount, usdValue: amount, signature: s.signature, detectedAt: at })
+        }
+        const i = keys.indexOf(self)
+        const sol = ((tx.meta.postBalances[i] || 0) - (tx.meta.preBalances[i] || 0)) / 1e9
+        const solUsd = prices.SOL != null ? sol * prices.SOL : null
+        if (sol > 0 && solUsd != null && solUsd >= DEPOSIT_MIN_USD) deposits.push({ symbol: 'SOL', amount: sol, usdValue: solUsd, signature: s.signature, detectedAt: at })
     }
-    return deposits
+    return { deposits, cursor: newest }
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────
@@ -461,15 +494,25 @@ async function main() {
     for (const w of wallets) log(`  ${w.id}: $${w.totalUsd ?? '?'}${w.stale ? ' [STALE]' : ''}`)
     if (unpriced.length) warn(`unpriced (not counted): ${unpriced.join(', ')}`)
 
-    // ── Deposit detection ───────────────────────────────────────────────────
-    // Only run on a FRESH live read — carried-forward data has no new signal.
+    // ── Deposit detection (from the chain, see detectDeposits) ─────────────
     let newDeposits = []
-    if (!NO_DEPOSITS && solanaLive) {
-        const previousSolana = previous?.solana
-        newDeposits = detectDeposits(solanaLive, previousSolana)
-        if (newDeposits.length) {
-            log(`💰 Detected ${newDeposits.length} deposit(s):`)
-            for (const d of newDeposits) log(`  +${d.amount.toFixed(2)} ${d.symbol} ($${d.usdValue.toFixed(2)})`)
+    let depositCursor = null
+    const depositLog = loadJson(DEPOSITS_PATH, { version: 1, entries: [] })
+    if (!NO_DEPOSITS) {
+        try {
+            // DEPOSIT_TEST_CURSOR replays an older window; honoured only in --dry-run (nothing written)
+            const startCursor = (DRY_RUN && process.env.DEPOSIT_TEST_CURSOR) || depositLog.solanaCursor || null
+            const r = await detectDeposits(startCursor, priceRead.prices)
+            const known = new Set((depositLog.entries || []).map(e => e.signature).filter(Boolean))
+            newDeposits = r.deposits.filter(d => !known.has(d.signature))
+            depositCursor = r.cursor
+            if (r.initialized) log(`Deposit cursor initialized at ${r.cursor.slice(0, 8)}… (no backfill)`)
+            if (newDeposits.length) {
+                log(`💰 Detected ${newDeposits.length} deposit(s):`)
+                for (const d of newDeposits) log(`  +${d.amount.toFixed(4)} ${d.symbol} ($${d.usdValue.toFixed(2)}) tx ${d.signature.slice(0, 8)}…`)
+            }
+        } catch (e) {
+            warn(`Deposit check skipped (cursor kept): ${e.message}`)
         }
     }
 
@@ -482,13 +525,15 @@ async function main() {
     saveJson(CAPITAL_POOL_PATH, snapshot)
     log(`Saved capital pool to ${CAPITAL_POOL_PATH}`)
 
+    if (depositCursor && depositCursor !== depositLog.solanaCursor) {
+        depositLog.solanaCursor = depositCursor
+        depositLog.rule = 'incoming transfer her wallet did not sign (chain check, 2026-12-01)'
+        for (const d of newDeposits) depositLog.entries.push({ ...d, poolUsdAfter: snapshot.poolUsd })
+        depositLog.updatedAt = new Date().toISOString()
+        saveJson(DEPOSITS_PATH, depositLog)
+    }
+
     if (newDeposits.length) {
-        const log_ = loadJson(DEPOSITS_PATH, { version: 1, entries: [] })
-        for (const d of newDeposits) {
-            log_.entries.push({ ...d, poolUsdAfter: snapshot.poolUsd })
-        }
-        log_.updatedAt = new Date().toISOString()
-        saveJson(DEPOSITS_PATH, log_)
 
         // Telegram + queue a tweet (tweet integration via Buffer is in post_to_buffer.js;
         // for now we just alert Gabriel via Telegram. The tweet step is wired in Pillar 5.)
