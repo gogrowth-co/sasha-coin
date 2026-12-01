@@ -348,12 +348,20 @@ function renderCapital(cap, ts, nav, deployedUsd){
   $('cap-ts').textContent = cap?.updatedAt ? 'as of '+relTime(cap.updatedAt) : ''
   const el = $('capital')
   if(!cap){ el.innerHTML = '<div class="empty">Capital data unavailable.</div>'; return }
-  const chainChip = {solana:{c:'#9945FF',t:'◎',col:'#fff'}, mantle:{c:'#65B3AE',t:'M',col:'#000'}}
+  const chainChip = {solana:{c:'#9945FF',t:'◎',col:'#fff'}, mantle:{c:'#65B3AE',t:'M',col:'#000'},
+    base:{c:'#0052FF',t:'B',col:'#fff'}, arbitrum:{c:'#28A0F0',t:'A',col:'#000'},
+    hyperliquid:{c:'#97FCE4',t:'H',col:'#000'}, xlayer:{c:'#e5e5e5',t:'X',col:'#000'}}
+  const explorers = {solana:'https://solscan.io/account/', mantle:`${EXPLORER}/address/`,
+    base:'https://basescan.org/address/', arbitrum:'https://arbiscan.io/address/',
+    hyperliquid:'https://app.hyperliquid.xyz/explorer/address/', xlayer:'https://www.oklink.com/xlayer/address/'}
+  const names = {xlayer:'X Layer'}
   let html = (cap.chains||[]).map(c=>{
     const m = chainChip[c.chain]||{c:'#444',t:'?',col:'#fff'}
-    const name = c.chain.charAt(0).toUpperCase()+c.chain.slice(1)
-    const expl = c.chain==='solana'?`https://solscan.io/account/${c.wallet}`:`${EXPLORER}/address/${c.wallet}`
-    return `<div class="caprow"><span class="lbl"><span class="chip" style="background:${m.c};color:${m.col}">${m.t}</span> ${name} <span class="addr-note">idle</span> <a class="addr" href="${expl}" target="_blank" rel="noopener">${shortHash(c.wallet)} ↗</a></span><span class="val">${fmtUsd(c.totalUsd)}</span></div>`
+    const name = names[c.chain] || (c.chain.charAt(0).toUpperCase()+c.chain.slice(1))
+    const expl = (explorers[c.chain]||`${EXPLORER}/address/`) + c.wallet
+    const note = c.role || 'idle'
+    const stale = c.stale ? ' <span class="addr-note">stale</span>' : ''
+    return `<div class="caprow"><span class="lbl"><span class="chip" style="background:${m.c};color:${m.col}">${m.t}</span> ${name} <span class="addr-note">${note}</span>${stale} <a class="addr" href="${expl}" target="_blank" rel="noopener">${shortHash(c.wallet)} ↗</a></span><span class="val">${fmtUsd(c.totalUsd)}</span></div>`
   }).join('')
   const idle = Number(cap.totalUsd)||0
   const dep  = Number(deployedUsd)||0
