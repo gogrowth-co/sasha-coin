@@ -12,6 +12,8 @@
  *   Solana      — 647TT6SWA48yrmH8Csb2QakeYMnCNh2oSFijLQpRksJw  (Byreal LP wallet)
  *   Mantle      — 0x21AF273dA03e695ead9d72B221Bd394f04D8A9A9    (ERC-8004 agent EOA)
  *   Base        — 0x21AF…A9A9 (same key; Aerodrome LP wallet)
+ *   Base        — 0x783363427f4dd64e97b5ec0cb5c94b2b8cac13b9    (sasha.base.eth, creator.bid agent wallet)
+ *   Base        — 0xba3BB320d35773ae0C44843BC5D7e5B3B0B08601    (controller EOA)
  *   Arbitrum    — 0xFAef67C0ee18dD89eaAA91a3d485e48949F7Ed04    (hedge wallet gas)
  *   Hyperliquid — 0xFAef…Ed04 (hedge margin account)
  *   X Layer     — 0xe451278F3ce3f80d2F18ab292Ad2C3dAfE461d1f    (oracle keeper)
@@ -263,6 +265,16 @@ const EVM_WALLETS = [
       rpc: process.env.BASE_RPC_URL || 'https://mainnet.base.org',
       tokens: { USDC: ['0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 6], WETH: ['0x4200000000000000000000000000000000000006', 18],
                 AERO: ['0x940181a94A35A4569E4529A3CDfB74e38FD98631', 18], CBBTC: ['0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf', 8] } },
+    // sasha.base.eth: creator.bid agent wallet (token() = $SASHA). Holds ETH and most of the
+    // $SASHA supply; $SASHA has no market price, so it is listed and left unvalued.
+    { id: 'base-agent-wallet', chain: 'base', role: 'creator.bid agent wallet', wallet: process.env.BASE_AGENT_SAFE || '0x783363427f4dd64e97b5ec0cb5c94b2b8cac13b9', native: 'ETH',
+      rpc: process.env.BASE_RPC_URL || 'https://mainnet.base.org',
+      tokens: { USDC: ['0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 6], WETH: ['0x4200000000000000000000000000000000000006', 18],
+                BID: ['0xa1832f7f4e534ae557f9b5ab76de54b1873e498b', 18], SASHA: ['0x6fd3dbdd16a9db5d11f859034584270272e557f5', 18] } },
+    // AGENT_PRIVATE_KEY EOA, controller of sasha.base.eth
+    { id: 'base-controller', chain: 'base', role: 'controller EOA', wallet: process.env.BASE_CONTROLLER_WALLET || '0xba3BB320d35773ae0C44843BC5D7e5B3B0B08601', native: 'ETH',
+      rpc: process.env.BASE_RPC_URL || 'https://mainnet.base.org',
+      tokens: { USDC: ['0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 6], WETH: ['0x4200000000000000000000000000000000000006', 18] } },
     { id: 'arbitrum-hedge', chain: 'arbitrum', role: 'hedge gas', wallet: HEDGE_WALLET, native: 'ETH',
       rpc: process.env.ARBITRUM_RPC_URL || 'https://arb1.arbitrum.io/rpc',
       tokens: { USDC: ['0xaf88d065e77c8cC2239327C5EDb3A432268e5831', 6] } },
