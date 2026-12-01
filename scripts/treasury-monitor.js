@@ -8,9 +8,14 @@
  *   2. Detect new inbound TXs to Sasha's wallets and append them to
  *      state/deposits.json. On a fresh deposit, queue a "thanks for capital" tweet.
  *
- * Wallets tracked:
- *   Solana  — 647TT6SWA48yrmH8Csb2QakeYMnCNh2oSFijLQpRksJw  (Byreal LP wallet)
- *   Mantle  — 0x21AF273dA03e695ead9d72B221Bd394f04D8A9A9    (ERC-8004 agent EOA)
+ * Wallets tracked (every key in her runtime, 2026-11-30):
+ *   Solana      — 647TT6SWA48yrmH8Csb2QakeYMnCNh2oSFijLQpRksJw  (Byreal LP wallet)
+ *   Mantle      — 0x21AF273dA03e695ead9d72B221Bd394f04D8A9A9    (ERC-8004 agent EOA)
+ *   Base        — 0x21AF…A9A9 (same key; Aerodrome LP wallet)
+ *   Arbitrum    — 0xFAef67C0ee18dD89eaAA91a3d485e48949F7Ed04    (hedge wallet gas)
+ *   Hyperliquid — 0xFAef…Ed04 (hedge margin account)
+ *   X Layer     — 0xe451278F3ce3f80d2F18ab292Ad2C3dAfE461d1f    (oracle keeper)
+ * Byreal LP positions are not here: build-dashboard-data.js adds them as deployedUsd.
  *
  * The capital pool definition:
  *   pool_usd = total_usd_value - GAS_RESERVE_USD
@@ -141,7 +146,7 @@ function fetchSolanaBalances() {
 // Sasha's EOA holds MNT for gas + (eventually) mETH as her treasury asset.
 // Returns { mntBalance, methBalance, totalUsd } or null.
 //
-async function fetchMantleBalances() {
+async function fetchMantleBalances(prices = {}) {
     const rpcUrl = process.env.MANTLE_RPC_URL || 'https://rpc.mantle.xyz'
     try {
         const nativeWei = await rpcCall(rpcUrl, 'eth_getBalance', [MANTLE_WALLET, 'latest'])
@@ -151,11 +156,15 @@ async function fetchMantleBalances() {
         const methBalanceWei = await rpcCall(rpcUrl, 'eth_call', [{ to: methAddr, data: callData }, 'latest'])
         const methBalance = parseInt(methBalanceWei, 16) / 1e18
 
-        const mntPrice = parseFloat(process.env.MNT_PRICE_USD || '0.50')
-        const ethPrice = parseFloat(process.env.ETH_PRICE_USD || '4500')
-        const methExchangeRate = parseFloat(process.env.METH_TO_ETH_RATE || '1.04')
-        const totalUsd = (mntBalance * mntPrice) + (methBalance * ethPrice * methExchangeRate)
-        return { mntBalance, methBalance, totalUsd, mntPriceAssumed: mntPrice, ethPriceAssumed: ethPrice }
+        // Live prices (2026-11-30): the old fixed MNT $0.50 / ETH $4500 overstated the book.
+        // mETH is priced directly; ETH x rate only when CoinGecko has no mETH price.
+        const mntPrice = prices.MNT ?? null
+        const methPrice = prices.METH ?? (prices.ETH != null ? prices.ETH * parseFloat(process.env.METH_TO_ETH_RATE || '1.04') : null)
+        const unpriced = []
+        if (mntPrice == null && mntBalance > 0) unpriced.push('MNT')
+        if (methPrice == null && methBalance > 0) unpriced.push('METH')
+        const totalUsd = (mntBalance * (mntPrice ?? 0)) + (methBalance * (methPrice ?? 0))
+        return { mntBalance, methBalance, totalUsd, mntPriceUsd: mntPrice, methPriceUsd: methPrice, unpriced }
     } catch (e) {
         warn(`Mantle balance fetch failed: ${e.message}`)
         return null
@@ -181,6 +190,150 @@ function rpcCall(url, method, params) {
         req.setTimeout(15_000, () => { req.destroy(); reject(new Error('RPC timeout')) })
         req.write(body); req.end()
     })
+}
+
+// ─── Live prices (CoinGecko) ────────────────────────────────────────────────
+//
+// One call for every non-stable asset the wallets hold. On failure the last
+// snapshot's prices are reused and flagged stale; an asset with no live or
+// previous price is left unvalued (never a hard-coded guess).
+const PRICE_IDS = {
+    ETH: 'ethereum', WETH: 'ethereum', MNT: 'mantle', METH: 'mantle-staked-ether',
+    OKB: 'okb', WOKB: 'okb', AERO: 'aerodrome-finance', CBBTC: 'coinbase-wrapped-btc', SOL: 'solana',
+}
+const STABLES_AT_PAR = new Set(['USDC', 'USDC.E', 'USDT', 'USDS', 'DAI', 'USD1'])
+
+function httpsJson(url, { method = 'GET', body = null, timeoutMs = 15_000 } = {}) {
+    return new Promise((resolve, reject) => {
+        const u = new URL(url)
+        const payload = body ? JSON.stringify(body) : null
+        const req = https.request({
+            hostname: u.hostname, path: u.pathname + u.search, method,
+            headers: { 'Accept': 'application/json', 'User-Agent': 'sasha-treasury/1',
+                ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}) },
+        }, res => {
+            let d = ''
+            res.on('data', c => d += c)
+            res.on('end', () => {
+                if (res.statusCode >= 400) return reject(new Error(`HTTP ${res.statusCode} from ${u.hostname}`))
+                try { resolve(JSON.parse(d)) } catch (e) { reject(e) }
+            })
+        })
+        req.on('error', reject)
+        req.setTimeout(timeoutMs, () => { req.destroy(); reject(new Error(`timeout ${u.hostname}`)) })
+        if (payload) req.write(payload)
+        req.end()
+    })
+}
+
+async function fetchPrices(previous) {
+    const ids = [...new Set(Object.values(PRICE_IDS))].join(',')
+    try {
+        const j = await httpsJson(`https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=usd`)
+        const prices = {}
+        for (const [sym, id] of Object.entries(PRICE_IDS)) {
+            if (j[id]?.usd != null) prices[sym] = j[id].usd
+        }
+        if (!Object.keys(prices).length) throw new Error('empty price response')
+        return { prices, stale: false, at: new Date().toISOString() }
+    } catch (e) {
+        warn(`Price fetch failed: ${e.message}`)
+        if (previous?.pricesUsd) return { prices: previous.pricesUsd, stale: true, at: previous.pricesAt || null }
+        return { prices: {}, stale: true, at: null }
+    }
+}
+
+function priceOf(sym, prices) {
+    const s = sym.toUpperCase()
+    if (STABLES_AT_PAR.has(s)) return 1
+    return prices[s] ?? null
+}
+
+// ─── EVM wallets (every wallet Sasha's runtime holds a key for) ─────────────
+//
+// main   0x21AF…A9A9: Base LP wallet + Mantle ERC-8004 EOA (same key)
+// hedge  0xFAef…Ed04: Hyperliquid hedge account; gas on Arbitrum
+// keeper 0xe451…1d1f: X Layer oracle keeper
+const HEDGE_WALLET  = process.env.HL_WALLET_ADDRESS || '0xFAef67C0ee18dD89eaAA91a3d485e48949F7Ed04'
+const XLAYER_WALLET = process.env.XLAYER_AGENT_WALLET || '0xe451278F3ce3f80d2F18ab292Ad2C3dAfE461d1f'
+const BASE_WALLET   = process.env.LP_BASE_WALLET || MANTLE_WALLET
+
+const EVM_WALLETS = [
+    { id: 'base-main', chain: 'base', role: 'LP wallet', wallet: BASE_WALLET, native: 'ETH',
+      rpc: process.env.BASE_RPC_URL || 'https://mainnet.base.org',
+      tokens: { USDC: ['0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 6], WETH: ['0x4200000000000000000000000000000000000006', 18],
+                AERO: ['0x940181a94A35A4569E4529A3CDfB74e38FD98631', 18], CBBTC: ['0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf', 8] } },
+    { id: 'arbitrum-hedge', chain: 'arbitrum', role: 'hedge gas', wallet: HEDGE_WALLET, native: 'ETH',
+      rpc: process.env.ARBITRUM_RPC_URL || 'https://arb1.arbitrum.io/rpc',
+      tokens: { USDC: ['0xaf88d065e77c8cC2239327C5EDb3A432268e5831', 6] } },
+    { id: 'xlayer-keeper', chain: 'xlayer', role: 'oracle keeper', wallet: XLAYER_WALLET, native: 'OKB',
+      rpc: process.env.XLAYER_RPC_URL || 'https://rpc.xlayer.tech',
+      tokens: { 'USDC.E': ['0x74b7F16337b8972027F6196A17a631aC6dE26d22', 6], WOKB: ['0xe538905cf8410324e03A5A23C1c177a474D59b2b', 18] } },
+]
+
+async function fetchEvmWallet(w, prices) {
+    const tokens = []
+    const nativeWei = await rpcCall(w.rpc, 'eth_getBalance', [w.wallet, 'latest'])
+    const nat = parseInt(nativeWei, 16) / 1e18
+    tokens.push({ symbol: w.native, balance: nat, isNative: true })
+    const owner = w.wallet.slice(2).toLowerCase().padStart(64, '0')
+    for (const [sym, [addr, dec]] of Object.entries(w.tokens)) {
+        const raw = await rpcCall(w.rpc, 'eth_call', [{ to: addr, data: '0x70a08231' + owner }, 'latest'])
+        const bal = Number(BigInt(raw || '0x0')) / 10 ** dec
+        if (bal > 0) tokens.push({ symbol: sym, balance: bal, contract: addr, isNative: false })
+    }
+    return valueTokens(tokens, prices)
+}
+
+function valueTokens(tokens, prices) {
+    let totalUsd = 0
+    const unpriced = []
+    for (const t of tokens) {
+        const p = priceOf(t.symbol, prices)
+        t.balance = Math.round(t.balance * 1e8) / 1e8
+        t.usdValue = p == null ? null : Math.round(t.balance * p * 100) / 100
+        if (p == null) { if (t.balance > 0) unpriced.push(t.symbol) } else totalUsd += t.balance * p
+    }
+    return { totalUsd: Math.round(totalUsd * 100) / 100, tokens, unpriced }
+}
+
+async function fetchHyperliquid(wallet) {
+    const url = 'https://api.hyperliquid.xyz/info'
+    const perp = await httpsJson(url, { method: 'POST', body: { type: 'clearinghouseState', user: wallet } })
+    const spot = await httpsJson(url, { method: 'POST', body: { type: 'spotClearinghouseState', user: wallet } })
+    const perpAccountUsd = parseFloat(perp?.marginSummary?.accountValue || '0')
+    const spotBalances = (spot?.balances || []).filter(b => parseFloat(b.total) > 0)
+        .map(b => ({ symbol: b.coin.toUpperCase(), balance: parseFloat(b.total) }))
+    const spotValued = valueTokens(spotBalances, {})   // HL spot: stables at par, others unvalued
+    return {
+        totalUsd: Math.round((perpAccountUsd + spotValued.totalUsd) * 100) / 100,
+        perpAccountUsd: Math.round(perpAccountUsd * 100) / 100,
+        openPositions: (perp?.assetPositions || []).length,
+        tokens: spotValued.tokens, unpriced: spotValued.unpriced,
+    }
+}
+
+// Each wallet is read on its own; a failed read carries the last good value
+// forward flagged stale (same rule as the Solana book), never zero.
+async function fetchAllWallets(previous, prices, now) {
+    const prevById = Object.fromEntries((previous?.wallets || []).map(w => [w.id, w]))
+    const jobs = [
+        ...EVM_WALLETS.map(w => ({ meta: { id: w.id, chain: w.chain, role: w.role, wallet: w.wallet }, run: () => fetchEvmWallet(w, prices) })),
+        { meta: { id: 'hyperliquid-hedge', chain: 'hyperliquid', role: 'hedge margin', wallet: HEDGE_WALLET }, run: () => fetchHyperliquid(HEDGE_WALLET) },
+    ]
+    const out = []
+    for (const j of jobs) {
+        try {
+            const r = await j.run()
+            out.push({ ...j.meta, ...r, stale: false, lastGoodAt: now })
+        } catch (e) {
+            warn(`${j.meta.id} balance fetch failed: ${e.message}`)
+            const prev = prevById[j.meta.id]
+            if (prev) out.push({ ...prev, stale: true, staleSince: prev.staleSince || now })
+            else out.push({ ...j.meta, totalUsd: null, tokens: [], stale: true, error: e.message.slice(0, 120) })
+        }
+    }
+    return out
 }
 
 // ─── Deposit detection (Solana side via Helius/Solscan-style RPC) ───────────
@@ -217,8 +370,10 @@ async function main() {
     const now = new Date().toISOString()
     const previous = loadJson(CAPITAL_POOL_PATH, null)   // loaded up front for carry-forward + deposit detection
 
+    const priceRead = await fetchPrices(previous)
     const solanaLive = fetchSolanaBalances()
-    const mantle = await fetchMantleBalances()
+    const mantle = await fetchMantleBalances(priceRead.prices)
+    const wallets = await fetchAllWallets(previous, priceRead.prices, now)
 
     // Carry-forward guard: a transient byreal-cli timeout must NEVER blank the
     // Solana book (that is the bug that made the dashboard read $1.46 instead of
@@ -251,8 +406,14 @@ async function main() {
         process.exit(1)
     }
 
-    const totalUsd = (solanaForSnapshot?.totalUsd || 0) + (mantle?.totalUsd || 0)
-    const poolUsd = Math.max(0, totalUsd - GAS_RESERVE_USD)
+    // poolUsd keeps its old scope (Solana + Mantle): position-sizer.js and byreal-trade.js
+    // size Solana trades from it, and money on Base or Hyperliquid cannot fund those.
+    // totalUsd is every wallet Sasha holds a key for (the dashboard's idle book).
+    const deployableUsd = (solanaForSnapshot?.totalUsd || 0) + (mantle?.totalUsd || 0)
+    const poolUsd = Math.max(0, deployableUsd - GAS_RESERVE_USD)
+    const walletsUsd = wallets.reduce((s, w) => s + (w.totalUsd || 0), 0)
+    const totalUsd = deployableUsd + walletsUsd
+    const unpriced = [...new Set([...(mantle?.unpriced || []), ...wallets.flatMap(w => w.unpriced || [])])]
 
     const snapshot = {
         version: 1,
@@ -260,6 +421,12 @@ async function main() {
         gasReserveUsd: GAS_RESERVE_USD,
         totalUsd: Math.round(totalUsd * 100) / 100,
         poolUsd: Math.round(poolUsd * 100) / 100,
+        poolScope: 'solana+mantle',
+        walletsStale: wallets.filter(w => w.stale).map(w => w.id),
+        unpriced,
+        pricesUsd: priceRead.prices,
+        pricesAt: priceRead.at,
+        pricesStale: priceRead.stale,
         solanaStale,
         solana: solanaForSnapshot ? {
             ...solanaForSnapshot,
@@ -270,14 +437,17 @@ async function main() {
             mntBalance: Math.round(mantle.mntBalance * 1e6) / 1e6,
             methBalance: Math.round(mantle.methBalance * 1e6) / 1e6,
             totalUsd: Math.round(mantle.totalUsd * 100) / 100,
-            mntPriceAssumed: mantle.mntPriceAssumed,
-            ethPriceAssumed: mantle.ethPriceAssumed,
+            mntPriceUsd: mantle.mntPriceUsd,
+            methPriceUsd: mantle.methPriceUsd,
         } : null,
+        wallets,
     }
 
     log(`Total USD: $${snapshot.totalUsd} | Pool (post gas reserve): $${snapshot.poolUsd}`)
     if (snapshot.solana) log(`  Solana: $${snapshot.solana.totalUsd} (${(snapshot.solana.tokens||[]).length} tokens)${solanaStale ? ' [STALE — carried forward]' : ''}`)
     if (mantle) log(`  Mantle: $${snapshot.mantle.totalUsd} (MNT ${snapshot.mantle.mntBalance}, mETH ${snapshot.mantle.methBalance})`)
+    for (const w of wallets) log(`  ${w.id}: $${w.totalUsd ?? '?'}${w.stale ? ' [STALE]' : ''}`)
+    if (unpriced.length) warn(`unpriced (not counted): ${unpriced.join(', ')}`)
 
     // ── Deposit detection ───────────────────────────────────────────────────
     // Only run on a FRESH live read — carried-forward data has no new signal.

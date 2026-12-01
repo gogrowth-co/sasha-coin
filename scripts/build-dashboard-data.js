@@ -175,7 +175,15 @@ function buildMantle() {
                 chain: 'mantle', wallet: capital.mantle.wallet, totalUsd: round(capital.mantle.totalUsd, 2),
                 mntBalance: round(capital.mantle.mntBalance, 4), methBalance: round(capital.mantle.methBalance, 6),
             } : null,
+            // Every other wallet her runtime holds a key for (treasury-monitor.js, 2026-11-30).
+            // Fields picked by name (allowlist): public address, chain, balances only.
+            ...(Array.isArray(capital.wallets) ? capital.wallets : []).map(w => ({
+                chain: String(w.chain || ''), role: w.role ? String(w.role) : null, wallet: String(w.wallet || ''),
+                totalUsd: round(w.totalUsd, 2), stale: !!w.stale,
+                tokens: (w.tokens || []).map(t => ({ symbol: String(t.symbol || ''), balance: round(t.balance, 6), usdValue: round(t.usdValue, 2) })),
+            })),
         ].filter(Boolean),
+        unpriced: Array.isArray(capital.unpriced) ? capital.unpriced.map(String) : [],
     } : null
 
     // --- treasury (mETH yield) ---
