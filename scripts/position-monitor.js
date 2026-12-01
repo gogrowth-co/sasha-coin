@@ -12,8 +12,8 @@
  *   - Funding kill: Hyperliquid funding rate < -54.75% annualized for 3+ consecutive periods
  *
  * On any breach: writes content/lp-rebalance-signal.json, sends Telegram alert.
- * MONITOR ONLY — it never closes/rebalances. Execution of any KILL stays gated on
- * Gabriel's confirmation via lp-rebalancer.js. OOR_ALERT is notify-only (no on-chain action).
+ * MONITOR ONLY — it never closes/rebalances. lp-rebalancer.js executes KILLs automatically
+ * (2026-12-01; confirmGated is honoured only when LP_KILL_REQUIRE_CONFIRM=1). OOR_ALERT is notify-only (no on-chain action).
  *
  * Usage:
  *   node scripts/position-monitor.js               # check all positions
@@ -294,7 +294,7 @@ async function evaluatePosition(position) {
         log(`  OOR ${oorMinutes.toFixed(0)} min, ${beyondPct.toFixed(1)}% beyond ${oorSide} band (timer: ${timeout} min, escalate: ${escalateMin} min, distance-kill: ${distKill}%)`)
         if (beyondPct >= distKill) {
             // Hard — trend: deep excursion past the band. Fires regardless of the timer.
-            // confirmGated: the rebalancer must NOT auto-execute this from cron — Gabriel confirms (see lp-rebalancer --confirm-kill).
+            // confirmGated only matters with LP_KILL_REQUIRE_CONFIRM=1; by default the rebalancer executes it (2026-12-01).
             actions.push({ type: 'KILL', reason: `OOR-${oorSide} ${beyondPct.toFixed(1)}% beyond band (trend)`, killSwitch: true, confirmGated: true })
         } else if (oorMinutes >= escalateMin) {
             // Escalated — sustained OOR past 24h (the manual policy documented in lp-positions.json's

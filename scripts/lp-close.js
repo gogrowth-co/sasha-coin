@@ -54,12 +54,18 @@ const COLLECT_ONLY = args.includes('--collect-only')
 const RPC_OVERRIDE = args.includes('--rpc') ? args[args.indexOf('--rpc') + 1] : null
 const tokenIdArg = args[args.indexOf('--token-id') + 1]
 if (!args.includes('--token-id') || !/^\d+$/.test(tokenIdArg || '')) {
-  console.error('Usage: node scripts/lp-close.js --token-id <id> [--execute]')
+  console.error('Usage: node scripts/lp-close.js --token-id <id> --pool <address> [--venue aerodrome|uniswap] [--execute]')
   process.exit(1)
 }
 const TOKEN_ID = BigInt(tokenIdArg)
 
-const NPM = '0x827922686190790b37229fd06084350E74485b72' // Aerodrome Slipstream NftPositionManager
+// --venue aerodrome (default, Slipstream) | uniswap (Uniswap v3). Same decrease/collect calls;
+// positions() differs only in field 4 (int24 tickSpacing vs uint24 fee), indexes are identical.
+const VENUE = args.includes('--venue') ? args[args.indexOf('--venue') + 1] : 'aerodrome'
+if (!['aerodrome', 'uniswap'].includes(VENUE)) { console.error('--venue must be aerodrome or uniswap'); process.exit(1) }
+const NPM = VENUE === 'uniswap'
+  ? '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f6'   // Uniswap v3 NonfungiblePositionManager (Base)
+  : '0x827922686190790b37229fd06084350E74485b72'   // Aerodrome Slipstream NftPositionManager
 const SLIPPAGE = 0.03
 const GAS_LIMIT = 600000n
 const MAX128 = (1n << 128n) - 1n
@@ -67,7 +73,9 @@ const MAX128 = (1n << 128n) - 1n
 const BASE_RPCS = (RPC_OVERRIDE ? [RPC_OVERRIDE] : [process.env.ALCHEMY_BASE_RPC, 'https://base-rpc.publicnode.com', 'https://mainnet.base.org', 'https://base.llamarpc.com']).filter(Boolean)
 
 const NPM_ABI = [
-  'function positions(uint256) view returns (uint96 nonce,address operator,address token0,address token1,int24 tickSpacing,int24 tickLower,int24 tickUpper,uint128 liquidity,uint256 fg0,uint256 fg1,uint128 owed0,uint128 owed1)',
+  VENUE === 'uniswap'
+    ? 'function positions(uint256) view returns (uint96 nonce,address operator,address token0,address token1,uint24 fee,int24 tickLower,int24 tickUpper,uint128 liquidity,uint256 fg0,uint256 fg1,uint128 owed0,uint128 owed1)'
+    : 'function positions(uint256) view returns (uint96 nonce,address operator,address token0,address token1,int24 tickSpacing,int24 tickLower,int24 tickUpper,uint128 liquidity,uint256 fg0,uint256 fg1,uint128 owed0,uint128 owed1)',
   'function ownerOf(uint256) view returns (address)',
   'function decreaseLiquidity((uint256 tokenId,uint128 liquidity,uint256 amount0Min,uint256 amount1Min,uint256 deadline)) returns (uint256 amount0,uint256 amount1)',
   'function collect((uint256 tokenId,address recipient,uint128 amount0Max,uint128 amount1Max)) returns (uint256 amount0,uint256 amount1)',
@@ -100,7 +108,7 @@ async function main() {
   if (!pk) { console.error('No Base key (AGENT_PRIVATE_KEY|MANTLE_AGENT_PK) in env'); process.exit(1) }
   const prov = await provider()
   const wallet = new ethers.Wallet(pk.startsWith('0x') ? pk : '0x' + pk, prov)
-  log(`lp-close ${EXECUTE ? '(EXECUTE)' : '(DRY RUN)'} | EOA ${wallet.address} | tokenId ${TOKEN_ID}`)
+  log(`lp-close ${EXECUTE ? '(EXECUTE)' : '(DRY RUN)'} | ${VENUE} | EOA ${wallet.address} | tokenId ${TOKEN_ID}`)
 
   const npm = new ethers.Contract(NPM, NPM_ABI, wallet)
   const owner = await npm.ownerOf(TOKEN_ID)
@@ -155,9 +163,11 @@ async function main() {
   }
 
   if (liquidity === 0n) {
-    // A 0-liquidity decrease reverts; the owed tokens are swept by the collect-only path.
-    log(`  liquidity is already 0 — nothing to decrease. Sweep the owed tokens with: node scripts/lp-close.js --token-id ${TOKEN_ID} --collect-only${EXECUTE ? ' --execute' : ''}`)
-    process.exit(0)
+    // A 0-liquidity decrease reverts. Exit 0 if nothing is owed (already exited); exit 3 when the
+    // principal is still owed on the NFT, so lp-rebalancer.js re-runs with --collect-only.
+    if (pos[10] === 0n && pos[11] === 0n) { log('  liquidity is already 0 and nothing owed: position already exited.'); return }
+    log(`  liquidity is already 0 but tokens are still owed. Sweep with: node scripts/lp-close.js --token-id ${TOKEN_ID} --collect-only${EXECUTE ? ' --execute' : ''}`)
+    process.exit(3)
   }
 
   const { a0, a1 } = clAmounts(sqrtP, tickLower, tickUpper, Number(liquidity)) // float copy for slippage math only; the tx encodes the bigint `liquidity`
@@ -199,6 +209,8 @@ async function main() {
   log(`  EOA now holds: ${s0sym} ${(Number(a0after) / 10 ** dec0).toFixed(8)} | ${s1sym} ${(Number(a1after) / 10 ** dec1).toFixed(6)}`)
   const posAfter = await npm.positions(TOKEN_ID)
   log(`  VERIFY liquidity now = ${posAfter[7]} ${posAfter[7] === 0n ? '✅ fully exited' : '❌ residual'}`)
+  // Exit code is the contract with lp-rebalancer.js: 0 only when the position is fully exited.
+  if (posAfter[7] !== 0n) process.exit(2)
 }
 
 main().catch(e => { console.error('FATAL:', e.shortMessage || e.message); process.exit(1) })
