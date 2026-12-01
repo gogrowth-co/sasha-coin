@@ -224,7 +224,7 @@ function buildMantle() {
 
     const lastAction = trades.find(t => t.status === 'success') || trades[0] || null
 
-    const positions = getOpenPositions()
+    const positions = [...getOpenPositions(), ...getBaseLpPositions()]
     const deployedUsd = positions.reduce((sum, x) => sum + (Number(x.liquidityUsd) || 0), 0)
     const wallet = (capitalOut && capitalOut.totalUsd) || 0
     const nav = round(wallet + deployedUsd, 2)
@@ -276,6 +276,38 @@ function getOpenPositions() {
         }))
     } catch (e) {
         console.error('[build-data] getOpenPositions failed:', e.message)
+        return []
+    }
+}
+
+// Base LP positions (the LP miner), so the Mantle page's total book counts them (2026-12-01: it only
+// listed Byreal and showed $60.69 instead of ~$100). Value = the reconciler's mark-to-market from the
+// previous cycle's lp-miner dashboard file (lp-reconcile.js runs after this script), else the cost basis.
+// Fields picked by name (allowlist): all public on-chain facts.
+function getBaseLpPositions() {
+    const rnd = (x, d) => { const m = Math.pow(10, d); return x == null || !Number.isFinite(Number(x)) ? null : Math.round(Number(x) * m) / m }
+    try {
+        const f = path.join(OUT, 'lp-miner', 'data', 'dashboard.json')
+        if (!fs.existsSync(f)) return []
+        const items = JSON.parse(fs.readFileSync(f, 'utf8'))?.positions?.items || []
+        return items.filter(it => it.status === 'open' && it.chain === 'base').map(it => {
+            const value = it.lpValueUsd ?? it.deployedBasisUsd ?? null
+            const uni = !String(it.project || '').includes('aerodrome')
+            const npm = uni ? '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1' : '0x827922686190790b37229fd06084350E74485b72'
+            return {
+                pair: `${String(it.symbol || '')} (Base, ${uni ? 'Uniswap' : 'Aerodrome'})`,
+                poolAddress: String(it.poolAddress || ''),
+                status: it.range?.inRange === false ? 'out-of-range' : 'in-range',
+                liquidityUsd: rnd(value, 2),
+                earnedUsd: rnd(it.swapFeesUsd ?? it.swapFeesPending, 4),
+                pnlUsd: it.lpValueUsd != null && it.deployedBasisUsd != null ? rnd(it.lpValueUsd - it.deployedBasisUsd, 4) : null,
+                valueSource: it.lpValueUsd != null ? 'mark-to-market' : 'cost basis',
+                // field name kept for the page's link column; points to the NFT on Basescan
+                solscanUrl: it.nftTokenId ? `https://basescan.org/nft/${npm}/${Number(it.nftTokenId)}` : null,
+            }
+        })
+    } catch (e) {
+        console.error('[build-data] getBaseLpPositions failed:', e.message)
         return []
     }
 }

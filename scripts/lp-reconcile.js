@@ -57,6 +57,17 @@ const NPM_ABI = [
     // ownerOf — derive staked/unstaked from chain truth (gauge owns NFT ⇒ staked) rather than the state flag.
     'function ownerOf(uint256 tokenId) view returns (address)',
 ]
+// Uniswap v3 on Base (2026-12-01 position NFT 6712490): positions() has uint24 fee where Slipstream
+// has int24 tickSpacing (same slot), slot0 has an extra uint8 feeProtocol. Reading a Uniswap NFT from
+// the Aerodrome NPM reverts with "ID", which left the LP-miner page with no value for it.
+const UNI_NPM = '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1'
+const UNI_NPM_ABI = [
+    'function positions(uint256) view returns (uint96 nonce,address operator,address token0,address token1,uint24 fee,int24 tickLower,int24 tickUpper,uint128 liquidity,uint256 f0,uint256 f1,uint128 o0,uint128 o1)',
+    'function collect((uint256 tokenId,address recipient,uint128 amount0Max,uint128 amount1Max)) returns (uint256 amount0,uint256 amount1)',
+    'function ownerOf(uint256 tokenId) view returns (address)',
+]
+const UNI_POOL_ABI = ['function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16 observationIndex,uint16 observationCardinality,uint16 observationCardinalityNext,uint8 feeProtocol,bool unlocked)']
+const isUniswap = (position) => !(position.project || '').includes('aerodrome')
 const MAX_UINT128 = (1n << 128n) - 1n
 // CL pool slot0 (sqrtPriceX96 + current tick) — Uniswap v3 / Aerodrome Slipstream identical
 const POOL_ABI = ['function slot0() view returns (uint160 sqrtPriceX96,int24 tick,uint16 observationIndex,uint16 observationCardinality,uint16 observationCardinalityNext,bool unlocked)']
@@ -196,7 +207,7 @@ async function reconcileBaseWallet(provider) {
 async function reconcileBasePosition(provider, position, prices, openPrice) {
     if (!position.nftTokenId) return { funded: null, reason: 'no NFT id recorded' }
     try {
-        const npm = new ethers.Contract(AERO_NPM, NPM_ABI, provider)
+        const npm = isUniswap(position) ? new ethers.Contract(UNI_NPM, UNI_NPM_ABI, provider) : new ethers.Contract(AERO_NPM, NPM_ABI, provider)
         const pos = await npm.positions(BigInt(position.nftTokenId))
         const liquidity = pos.liquidity
         const funded = liquidity > 0n
@@ -229,7 +240,7 @@ async function reconcileBasePosition(provider, position, prices, openPrice) {
         // ── Mark to market: read the live pool price, split L into token amounts ──
         if (funded && position.poolAddress && t0 && t1) {
             try {
-                const pool = new ethers.Contract(position.poolAddress, POOL_ABI, provider)
+                const pool = new ethers.Contract(position.poolAddress, isUniswap(position) ? UNI_POOL_ABI : POOL_ABI, provider)
                 const s0 = await pool.slot0()
                 const sqrtP = s0.sqrtPriceX96
                 const currentTick = Number(s0.tick)

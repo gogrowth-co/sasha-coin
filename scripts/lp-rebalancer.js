@@ -14,9 +14,10 @@
  * As of 2026-07-05 (H-3, security-audit-fable5-2026-07-04.md) EVERY killSwitch action also
  * carries confirmGated:true — stop-loss, HF emergency, and funding-kill used to auto-execute
  * from the 30-min cron with no human gate and no historical validation of the thresholds.
- * All KILL actions now require --confirm-kill / LP_KILL_OK=1 until a price-history backtest
- * validates the thresholds, at which point stop-loss/HF-emergency/funding-kill may be
- * un-gated for speed (OOR-distance/hedge-liq-proximity should likely stay manual either way).
+ * 2026-12-01 (Gabriel: "needs to be automated"): KILLs auto-execute again. Base closes now go
+ * through lp-close.js (before this, a Base KILL moved nothing on-chain but reported EXECUTED);
+ * a failed close alerts [KILL FAILED], keeps the position open and retries next cycle; a closed
+ * Base LP triggers hedge-executor at once to close its short. LP_KILL_REQUIRE_CONFIRM=1 restores the gate.
  *
  * Usage:
  *   node scripts/lp-rebalancer.js                    # dry-run (default)
@@ -39,10 +40,11 @@ const WORKSPACE = process.env.OPENCLAW_WORKSPACE || path.resolve(__dirname, '..'
 
 const args = process.argv.slice(2)
 const EXECUTE      = args.includes('--execute')
-// confirm-gated KILLs (from the OOR-distance / hedge-liq monitor guards) NEVER auto-execute from the
-// cron. They require an explicit human gate: --confirm-kill flag OR LP_KILL_OK=1 env (the */30 cron
-// passes neither). Until then the rebalancer alerts "pending confirmation" and leaves the signal intact.
-const CONFIRM_KILL = args.includes('--confirm-kill') || process.env.LP_KILL_OK === '1'
+// KILLs auto-execute (Gabriel 2026-12-01: "needs to be automated"). The 2026-07-05 gate cost the
+// 2026-08-19 position ~5 h: the hedge was liquidated at 15:27 and the LP was closed by hand at 20:22.
+// LP_KILL_REQUIRE_CONFIRM=1 puts the gate back (then --confirm-kill / LP_KILL_OK=1 releases it).
+const KILL_GATE    = process.env.LP_KILL_REQUIRE_CONFIRM === '1'
+const CONFIRM_KILL = !KILL_GATE || args.includes('--confirm-kill') || process.env.LP_KILL_OK === '1'
 const POSITION_ARG = (() => { const i = args.indexOf('--position'); return i !== -1 ? args[i+1] : null })()
 const CHAIN_ARG    = (() => { const i = args.indexOf('--chain');    return i !== -1 ? args[i+1] : null })()
 
@@ -89,7 +91,8 @@ function saveJson(p, data) {
 }
 
 function appendLog(entry) {
-    const store = loadJson(REBALANCE_LOG) || { entries: [] }
+    const store = loadJson(REBALANCE_LOG) || {}
+    store.entries = Array.isArray(store.entries) ? store.entries : []
     store.entries.unshift({ ...entry, loggedAt: new Date().toISOString() })
     store.entries = store.entries.slice(0, 200)
     saveJson(REBALANCE_LOG, store)
@@ -182,22 +185,64 @@ async function closeAndReopen(position, dryRun) {
     return { success: dryRun, action: 'CLOSE_REOPEN', chain: 'base', dry: dryRun }
 }
 
+// Base close through lp-close.js. Its exit code is the contract: 0 = fully exited,
+// 3 = liquidity already 0 with tokens still owed (sweep with --collect-only), anything else = failed.
+function baseClose(position, dryRun) {
+    if (!position.nftTokenId || !position.poolAddress) return { success: false, error: 'position has no nftTokenId/poolAddress' }
+    if (position.staked) return { success: false, error: 'NFT is staked in a gauge: unstake before closing (not automated)' }
+    const venue = (position.project || '').includes('aerodrome') ? 'aerodrome' : 'uniswap'
+    const base = `node ${path.join(WORKSPACE, 'scripts', 'lp-close.js')} --token-id ${position.nftTokenId} --pool ${position.poolAddress} --venue ${venue}`
+    const run = (extra) => {
+        const cmd = `${base}${extra}${dryRun ? '' : ' --execute'}`
+        log(`lp-close: ${cmd}`)
+        try { return { code: 0, out: execSync(cmd, { cwd: WORKSPACE, timeout: 240_000, encoding: 'utf8' }) } }
+        catch (e) { return { code: e.status ?? 1, out: `${e.stdout || ''}${e.stderr || ''}` } }
+    }
+    let r = run('')
+    if (r.code === 3) r = run(' --collect-only')
+    const txs = [...r.out.matchAll(/tx (0x[0-9a-fA-F]{64})/g)].map(m => m[1])
+    if (r.code !== 0) return { success: false, error: `lp-close exit ${r.code}: ${r.out.trim().split('\n').slice(-2).join(' | ')}`, txs }
+    return { success: true, txs, output: r.out.trim().split('\n').slice(-3).join(' | ') }
+}
+
 async function killPosition(position, reason, dryRun) {
     log(`🚨 KILL SWITCH — ${position.id} reason: ${reason}`)
-    let result = { success: true, dry: dryRun }
-    if (position.chain === 'solana') {
-        result = byrealExec(`byreal-cli position close --id ${position.id}`, dryRun)
-    } else {
-        if (!dryRun) warn('Base kill requires AGENT_PRIVATE_KEY')
+    let result
+    if (position.chain === 'solana') result = byrealExec(`byreal-cli position close --id ${position.id}`, dryRun)
+    else result = baseClose(position, dryRun)
+
+    if (!result.success) {
+        // Never report a close that did not happen: the position stays open and the signal is kept.
+        warn(`KILL FAILED for ${position.id}: ${result.error}`)
+        sendTelegram(
+            `⛔ <b>[KILL FAILED]</b> ${position.symbol} (${position.chain}) is STILL OPEN\n` +
+            `Reason to close: ${reason}\nError: ${String(result.error).slice(0, 300)}\n` +
+            `The rebalancer retries on the next cycle.`
+        )
+        return { ...result, action: 'KILL', reason, positionId: position.id }
     }
-    writeAttestation('CLOSE_LP_POSITION', position.symbol, null)
+    writeAttestation('CLOSE_LP_POSITION', position.symbol, (result.txs || [])[0] || null)
     sendTelegram(
         `🚨 <b>[KILL SWITCH]</b> Position ${position.id} CLOSED\n` +
         `Pair: ${position.symbol} | Chain: ${position.chain}\nReason: ${reason}\n` +
-        `${EXECUTE ? '✅ EXECUTED' : '🔍 DRY RUN'}`
+        `${dryRun ? '🔍 DRY RUN' : '✅ EXECUTED' + ((result.txs || []).length ? `\nTx: ${result.txs.join(', ')}` : '')}`
     )
-    if (EXECUTE) clearAlert(WORKSPACE, `lp-rebalancer:kill-pending:${position.id}`)
-    return { ...result, action: 'KILL', reason }
+    if (!dryRun) clearAlert(WORKSPACE, `lp-rebalancer:kill-pending:${position.id}`)
+    return { ...result, action: 'KILL', reason, positionId: position.id }
+}
+
+// After a Base LP is closed its hedge is orphaned: run the hedge executor now (it sweeps shorts
+// with no backing LP) instead of waiting up to 30 min for its own cron.
+function closeOrphanedHedge() {
+    const cmd = `node ${path.join(WORKSPACE, 'scripts', 'hedge-executor.js')} --execute`
+    log(`hedge: ${cmd}`)
+    try {
+        const out = execSync(cmd, { cwd: WORKSPACE, timeout: 180_000, encoding: 'utf8', env: { ...process.env, HEDGE_LIVE_OK: '1' } })
+        log(`hedge: ${out.trim().split('\n').slice(-3).join(' | ')}`)
+    } catch (e) {
+        warn(`hedge close after KILL failed (its own cron retries in <=30 min): ${e.message}`)
+        sendTelegram(`⚠️ <b>[HEDGE]</b> LP closed but the hedge close failed: ${String(e.message).slice(0, 200)}. hedge-executor cron retries within 30 min.`)
+    }
 }
 
 async function deleverage(position, currentHf, dryRun) {
@@ -316,10 +361,16 @@ async function main() {
         appendLog({ positionId: action.positionId, symbol: position.symbol, chain: position.chain, ...result, executed: EXECUTE })
     }
 
+    const failedKill = results.some(r => r.action === 'KILL' && !r.success)
     if (EXECUTE && results.some(r => r.success) && !pendingConfirmation) {
         updatePositionsState(results)
-        fs.unlinkSync(SIGNAL_PATH)
-        log('Cleared lp-rebalance-signal.json')
+        // A failed KILL keeps the signal so the next cycle retries it.
+        if (!failedKill) { fs.unlinkSync(SIGNAL_PATH); log('Cleared lp-rebalance-signal.json') }
+        else log('Signal retained — a KILL failed and will be retried next cycle.')
+        const store = loadJson(POSITIONS_PATH)
+        const killedBase = results.some(r => r.action === 'KILL' && r.success &&
+            (store?.closedPositions || []).some(c => c.id === r.positionId && c.chain === 'base'))
+        if (killedBase) closeOrphanedHedge()
     } else if (pendingConfirmation) {
         log('Signal retained — a confirm-gated KILL is pending. Re-run with --confirm-kill to execute, or it will refresh next monitor cycle.')
     }

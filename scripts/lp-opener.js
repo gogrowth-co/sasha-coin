@@ -86,7 +86,7 @@ const ADDR = {
     USDC:  '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
     cbBTC: '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf',
     // Uniswap v3
-    UNISWAP_NFT_MGR:    '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f6',
+    UNISWAP_NFT_MGR:    '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1',
     UNISWAP_SWAP_ROUTER: '0x2626664c2603336E57B271c5C0b26F421741e481',
     // Aerodrome Slipstream
     AERO_NFT_MGR:    '0x827922686190790b37229fd06084350E74485b72',
@@ -375,6 +375,28 @@ async function swapUsdcToCbBtc(amountUsdcRaw, wallet, provider, dryRun) {
     return true
 }
 
+// ─── Auto-swap: USDC → WETH (WETH/USDC pools) ────────────────────────────────
+//
+// 2026-12-01: the opener only auto-swapped for cbBTC, so a USDC-funded WETH/USDC
+// position halted on "insufficient WETH". Single hop on the Uniswap v3 0.05% pool,
+// with a real minimum out (the shortfall itself), never amountOutMinimum 0.
+async function swapUsdcToWeth(amountUsdcRaw, minWethRaw, wallet, dryRun) {
+    log(`  Auto-swap: ${(Number(amountUsdcRaw) / 1e6).toFixed(2)} USDC → WETH (min ${(Number(minWethRaw) / 1e18).toFixed(6)} WETH)`)
+    if (dryRun) { log('  DRY RUN — would swap via Uniswap v3 USDC→WETH 0.05%'); return true }
+    const usdc = new ethers.Contract(ADDR.USDC, ERC20_ABI, wallet)
+    const router = new ethers.Contract(ADDR.UNISWAP_SWAP_ROUTER, UNI_SWAP_ROUTER_ABI, wallet)
+    const allowance = await usdc.allowance(wallet.address, ADDR.UNISWAP_SWAP_ROUTER)
+    if (allowance < amountUsdcRaw) {
+        log('  Approving USDC for Uniswap SwapRouter02 (exact amount)...')
+        await (await usdc.approve(ADDR.UNISWAP_SWAP_ROUTER, amountUsdcRaw)).wait(2)
+    }
+    const path = ethers.concat([ADDR.USDC, '0x0001f4', ADDR.WETH])
+    const tx = await router.exactInput({ path, recipient: wallet.address, amountIn: amountUsdcRaw, amountOutMinimum: minWethRaw })
+    const receipt = await tx.wait(2)
+    log(`  Swap tx: ${receipt.hash}`)
+    return true
+}
+
 // ─── Balance Check ────────────────────────────────────────────────────────────
 
 async function checkBalances(position, amount0Desired, amount1Desired, wallet, provider) {
@@ -484,8 +506,37 @@ async function openPosition(position, dryRun) {
         }
     }
 
+    // ── Auto-swap for WETH/USDC: token0 = WETH, token1 = USDC ──
+    let swapPlanned = false
+    if (!isCbBtcPool) {
+        const weth = new ethers.Contract(ADDR.WETH, ERC20_ABI, provider)
+        const usdc = new ethers.Contract(ADDR.USDC, ERC20_ABI, provider)
+        const [wethBal, usdcBal] = await Promise.all([weth.balanceOf(wallet.address), usdc.balanceOf(wallet.address)])
+        const wethShortfall = amount0Desired > wethBal ? amount0Desired - wethBal : 0n
+        if (wethShortfall > 0n) {
+            const wethNeededUsd = Number(wethShortfall) / 1e18 * currentPrice
+            const usdcToSwapRaw = BigInt(Math.ceil(wethNeededUsd * 1.01 * 1e6))     // +1% so the min-out still covers the shortfall
+            const minWethRaw    = wethShortfall
+            log(`  WETH shortfall: ${(Number(wethShortfall) / 1e18).toFixed(6)} WETH (~$${wethNeededUsd.toFixed(2)})`)
+            if (usdcBal < amount1Desired + usdcToSwapRaw) {
+                const need = Number(amount1Desired + usdcToSwapRaw) / 1e6
+                sendTelegram(`❌ <b>[LP_OPENER]</b> Need $${need.toFixed(2)} USDC on Base for ${position.symbol} (LP + swap to WETH). Wallet: <code>${wallet.address}</code>`)
+                return { success: false, error: 'Insufficient USDC for position + swap', walletAddress: wallet.address }
+            }
+            await swapUsdcToWeth(usdcToSwapRaw, minWethRaw, wallet, !EXECUTE)
+            swapPlanned = !EXECUTE
+        }
+    }
+
     // Check balances (post-swap)
     const balCheck = await checkBalances(position, amount0Desired, amount1Desired, wallet, provider)
+    if (swapPlanned) {
+        // Dry run: the swap did not happen, so the WETH side is short by design. Report and stop here.
+        log(`  DRY RUN — after the swap the wallet would hold the WETH side; would mint: tickLower=${tickLower} tickUpper=${tickUpper}`)
+        log(`  amount0Desired=${amount0Desired} (WETH ${(Number(amount0Desired) / 1e18).toFixed(6)}) amount1Desired=${amount1Desired} (USDC ${(Number(amount1Desired) / 1e6).toFixed(2)})`)
+        log(`  NftManager: ${nftMgrAddr} (${isAerodrome ? 'Aerodrome' : 'Uniswap v3'})`)
+        return { success: true, dry: true, tickLower, tickUpper, amount0Desired: amount0Desired.toString(), amount1Desired: amount1Desired.toString() }
+    }
 
     // Use actual post-swap balances if they're slightly below desired (handles swap-settlement drift).
     // The mint() function deposits up to amount{0,1}Desired and returns unused — so capping
@@ -586,12 +637,16 @@ async function openPosition(position, dryRun) {
     const receipt = await mintTx.wait()
     log(`  Mint tx: ${receipt.hash}`)
 
-    // Parse tokenId from IncreaseLiquidity event (topic[0] = keccak256("IncreaseLiquidity(uint256,uint128,uint256,uint256)"))
-    const INCREASE_LIQUIDITY_TOPIC = '0x3067048beee31b25b2f1681f88dac838c8bba36af25bfb2b7cf7473a5847e35'
+    // tokenId = the NFT minted to us: ERC-721 Transfer(from 0x0) emitted by the position manager.
+    // (2026-12-01: the old IncreaseLiquidity topic constant was 63 hex digits, so it never matched
+    // and every open was recorded with tokenId null.)
+    const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)')
+    const ZERO_TOPIC = ethers.zeroPadValue('0x', 32)
     let tokenId = null
     for (const log_ of receipt.logs) {
-        if (log_.topics[0] === INCREASE_LIQUIDITY_TOPIC) {
-            tokenId = BigInt(log_.topics[1]).toString()
+        if (log_.address.toLowerCase() === nftMgrAddr.toLowerCase() && log_.topics[0] === TRANSFER_TOPIC &&
+            log_.topics[1] === ZERO_TOPIC && log_.topics.length === 4) {
+            tokenId = BigInt(log_.topics[3]).toString()
             break
         }
     }
