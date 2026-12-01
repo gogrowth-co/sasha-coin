@@ -140,7 +140,10 @@ async function getBasePositionState(position) {
         // For cbBTC/USDC positions use 'coingecko:bitcoin'.
         const coinId = position.coinId || 'coingecko:ethereum'
         const data = await fetchJson(`https://coins.llama.fi/prices/current/${coinId}`)
-        const currentPrice = data?.coins?.[coinId]?.price || 0
+        const currentPrice = Number(data?.coins?.[coinId]?.price)
+        // A missing price must never read as $0: that is "100% below the band" and, with automated
+        // KILLs (2026-12-01), would close a healthy position. Treat it as a failed read (skipped).
+        if (!(currentPrice > 0)) throw new Error(`no price for ${coinId} from DefiLlama`)
 
         const lower = position.lowerPrice || 0
         const upper = position.upperPrice || 0

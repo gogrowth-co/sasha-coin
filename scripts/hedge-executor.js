@@ -354,6 +354,14 @@ async function main() {
     // always reflect reality. The order path below may overwrite hedgeSize with target.
     pos.hedgeSize = cur
     pos.hedgePerp = delta.hlPerp
+    // Record the live liquidation price: position-monitor's liq-proximity KILL guard is inert without it
+    // (2026-12-01: it was never written, so the guard never ran).
+    try {
+      const st = await info.clearinghouseState({ user: address })
+      const hp = (st.assetPositions || []).find((x) => x.position?.coin === delta.hlPerp)
+      const lp = parseFloat(hp?.position?.liquidationPx)
+      if (lp > 0) pos.hedgeLiquidationPx = lp
+    } catch (e) { log(`  warn: liquidation price read failed (${e.message})`) }
     pos.hedgeMark = m.markPx
     pos.hedgeNotionalUsd = Math.round(cur * m.markPx * 100) / 100
     pos.hedgeFundingAnnPct = Math.round(annFunding * 10) / 10
