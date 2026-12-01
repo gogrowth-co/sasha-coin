@@ -69,6 +69,7 @@ const MANUAL_SIZE = val('--size') ? parseFloat(val('--size')) : null
 
 // ─── config ─────────────────────────────────────────────────────────────────────
 const DRIFT_THRESHOLD   = 0.05      // 5% delta drift -> adjust
+const HL_MIN_ORDER_USD  = 10        // Hyperliquid minimum order notional; smaller rehedges are held, not sent
 const FUNDING_KILL_ANN  = -54.75    // annualized %; 3 consecutive periods -> close
 const TARGET_LEVERAGE   = 4         // isolated 4x: margin = 25% of notional (more capital-efficient)
 const TARGET_MARGIN_PCT = 0.35      // fund HL wallet at 35% of LP notional (adds safety buffer over 25% min)
@@ -421,6 +422,19 @@ async function main() {
     const side = diff > 0 ? 'short' : 'closeShort'
     const size = Number(Math.abs(diff).toFixed(m.szDecimals))
     if (size <= 0) { log('  diff below min size, no action'); continue }
+    // Hyperliquid rejects any order under $10 notional ("Order must have minimum value of $10").
+    // A small rehedge would fail and alert every cycle (2026-12-01: 0.0015 ETH ~ $2.50 on a ~$18
+    // short). Hold instead and say so; the adjustment goes through once the gap reaches $10.
+    // Full closes (KILL, funding kill, orphan sweep) use their own paths above and are not affected.
+    const adjustUsd = size * m.markPx
+    if (adjustUsd < HL_MIN_ORDER_USD) {
+      log(`  holding: ${side === 'short' ? 'increase' : 'reduce'} of ${size} ${delta.hlPerp} ($${adjustUsd.toFixed(2)}) is below Hyperliquid's $${HL_MIN_ORDER_USD} minimum order (drift ${(drift * 100).toFixed(1)}%); adjusts once the gap reaches $${HL_MIN_ORDER_USD}`)
+      pos.hedgeHeldBelowMinAt = new Date().toISOString()
+      pos.hedgeHeldBelowMinUsd = Number(adjustUsd.toFixed(2))
+      continue
+    }
+    delete pos.hedgeHeldBelowMinAt
+    delete pos.hedgeHeldBelowMinUsd
     log(`  ACTION: ${side === 'short' ? 'increase' : 'reduce'} short by ${size} ${delta.hlPerp} (drift ${(drift * 100).toFixed(1)}%)`)
 
     if (!EXECUTE) { log('  (dry run — pass --execute + HEDGE_LIVE_OK=1 to place)'); continue }
