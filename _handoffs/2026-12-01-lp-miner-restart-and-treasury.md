@@ -52,6 +52,24 @@ Code (merged to main):
 
 Drills: the automated KILL was replayed live through the 02:33 UTC cron on a dead NFT (71722642, no money): closed, state updated, signal cleared, hedge sweep ran, Telegram sent. The failure path was replayed in a throwaway workspace: with no key, KILL FAILED, the position stays open and the signal is kept.
 
+## Close rules (automated, no confirmation)
+`scripts/position-monitor.js` (cron `*/30`, :00 and :30) raises the action; `scripts/lp-rebalancer.js --execute` (cron `3,33`) executes it: `lp-close.js` closes the Uniswap NFT, then `hedge-executor.js` closes the Hyperliquid short at once, and Telegram reports it. Thresholds in `KILL` in `position-monitor.js`; per-position overrides in `state/lp-positions.json`.
+
+| Trigger | Threshold | Action |
+|---|---|---|
+| Out of range, timer | 12 h continuous outside $1,450-$1,960 (`oorTimeoutMinutes` 720) | `OOR_ALERT` only: Telegram, position kept |
+| Out of range, sustained | **24 h** continuous (`oorSustainedEscalateMinutes` 1440) | **KILL: close LP + hedge** |
+| Out of range, distance | **price ≥ 5% past the breached edge** (`oorDistanceKillPct` 5): below ~$1,378 or above ~$2,058 | **KILL at once**, regardless of the timer |
+| Hedge near liquidation | mark within 3% of `hedgeLiquidationPx` ($2,515) | KILL at once (the 5% rule fires first at this range) |
+| Stop-loss | PnL ≤ -15% (`LP_STOPLOSS_PCT`); emergency ≤ -25% (`LP_STOPLOSS_EMERGENCY_PCT`) | KILL |
+| Hyperliquid funding | < -54.75% annualised for 3 periods | close the hedge only |
+
+- The 24 h timer resets the moment price is back in range (a wick that reverts cancels it).
+- A missing price feed is a failed read: the cycle skips the position and never closes on it.
+- If a close fails: `[KILL FAILED] … STILL OPEN` on Telegram, the position stays recorded as open, and the next 30-min cycle retries.
+- `LP_KILL_REQUIRE_CONFIRM=1` in the cron env would restore the manual gate (not set; do not set it without Gabriel).
+- Last checked 2026-12-01 19:00 UTC: price 1692.64, in range, "All positions healthy"; rebalancer 19:03 "No rebalance signal".
+
 ## Decisions made (and why)
 - **KILLs are automatic, no confirmation** (Gabriel, 2026-12-01). The gate cost the August position about 5 h: the hedge was liquidated at 15:27 and the LP was closed by hand at 20:22. Do not put the gate back without asking him.
 - **Hedge at 2x, never 5x**. The August 5x hedge was liquidated on an upside move. At 2x, liquidation (~+47%) sits far beyond the 5%-past-range kill.
