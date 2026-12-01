@@ -405,9 +405,12 @@ async function main() {
     if (process.env.HEDGE_LIVE_OK !== '1') { log('  ⛔ refusing live order: HEDGE_LIVE_OK != 1'); continue }
 
     try {
-      // Isolated margin at 4x: margin = 25% of notional, fund wallet at TARGET_MARGIN_PCT (35%) for buffer.
+      // Isolated margin. Leverage comes from the position (hedgeLeverage, e.g. 2 = margin 50% of notional,
+      // liquidation about +48%), else TARGET_LEVERAGE (2026-12-01: the August 5x hedge was liquidated).
       // isCross: false = isolated; if the position already exists and can't change, updateLeverage is a no-op.
-      await exchange.updateLeverage({ asset: m.idx, isCross: false, leverage: TARGET_LEVERAGE }).catch((e) => {
+      const lev = Number(pos.hedgeLeverage) > 0 ? Math.round(Number(pos.hedgeLeverage)) : TARGET_LEVERAGE
+      log(`  leverage: ${lev}x isolated`)
+      await exchange.updateLeverage({ asset: m.idx, isCross: false, leverage: lev }).catch((e) => {
         log(`  warn: updateLeverage skipped (${e.message}) — position may already be open`)
       })
       const res = await placeOrder(exchange, m, side, size)
