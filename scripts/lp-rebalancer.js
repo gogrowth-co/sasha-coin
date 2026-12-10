@@ -267,7 +267,7 @@ function updatePositionsState(actionResults) {
             if (idx !== -1) {
                 const closed = store.positions.splice(idx, 1)[0]
                 store.closedPositions = store.closedPositions || []
-                store.closedPositions.push({ ...closed, closedAt: new Date().toISOString(), closeReason: result.action })
+                store.closedPositions.push({ ...closed, status: 'closed', closedAt: new Date().toISOString(), closeReason: result.action })
             }
             if (result.action === 'CLOSE_REOPEN' && result.newPositionId) {
                 store.positions.push({ id: result.newPositionId, openedAt: new Date().toISOString(), lowerPrice: result.newLower, upperPrice: result.newUpper })
